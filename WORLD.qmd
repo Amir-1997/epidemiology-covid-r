@@ -24,14 +24,351 @@ This document presents an exploratory epidemiological and geospatial analysis of
 Load the required R packages for data wrangling, visualization, geospatial mapping, and animation:
 
 ```{r}
-library(tidyverse)     # Data manipulation and visualization
-library(lubridate)     # Date parsing and temporal aggregation
-library(scales)        # Axis formatting
-library(patchwork)     # Multi-panel figure composition
-library(gganimate)     # Temporal animation
-library(gifski)        # GIF rendering backend
-library(ggthemes)      # Cartographic themes
-library(rnaturalearth) # Country and state boundary polygons
-library(sf)            # Simple features geospatial operations
-library(maps)          # Auxiliary map data
-library(magick)        # GIF image handling
+library(tidyverse)     
+library(lubridate)
+library(scales)        
+library(patchwork)     
+library(gganimate)     
+library(gifski)        
+library(ggthemes)      
+library(rnaturalearth) 
+library(sf)            
+library(maps)          
+library(magick)        
+```
+
+### Data Ingestion & Initial Inspection
+
+```{r}
+path <- "tested_worldwide.csv"
+COVID_raw <- read.csv(path)
+str(COVID_raw)
+```
+
+The raw dataset comprises `27,641` observations across `12` epidemiological and administrative variables. Because these records reflect aggregate surveillance counts rather than individual-level causal cohorts, the analysis focuses on descriptive epidemiology, temporal trends, and spatial distribution.
+
+### Data Quality & Missingness Assessment
+
+Convert the `Date` variable from character strings to `Date` objects and quantify column-level missingness:
+
+```{r}
+df <- COVID_raw %>%
+  mutate(Date = as.Date(Date, format = "%Y-%m-%d"))
+
+na_summary <- tibble(
+  Column = names(df),
+  na_pct = round(colMeans(is.na(df)), 2)
+)
+
+na_summary
+```
+
+Variables with excessive missingness (`hospitalized`, `active`, and `hospitalizedCurr`) lack sufficient completeness for reliable longitudinal inference and are excluded during data cleaning.
+
+### Observation Distribution Across Countries
+
+```{r}
+fig1 <- df %>%
+  mutate(Country_Region = fct_lump(Country_Region, n = 15)) %>%
+  count(Country_Region, sort = TRUE) %>%
+  mutate(Country_Region = fct_reorder(Country_Region, n)) %>%
+  ggplot(aes(Country_Region, n, fill = Country_Region)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  theme_test() +
+  labs(
+    title = "Observation Count Distribution Across Top Regions",
+    x = "Country / Region",
+    y = "Record Count"
+  ) +
+  theme(
+    plot.title = element_text(
+      size = 9,
+      hjust = 0.5,
+      margin = margin(b = 10)
+    )
+  )
+
+fig2 <- df %>%
+  mutate(Country_Region = fct_lump(Country_Region, n = 15)) %>%
+  count(Country_Region, sort = TRUE) %>%
+  ggplot(aes(n)) +
+  geom_boxplot() +
+  labs(
+    title = "Distribution of Registry Counts",
+    x = "Record Count"
+  ) +
+  theme_test() +
+  theme(
+    plot.title = element_text(
+      size = 9,
+      hjust = 0.5,
+      margin = margin(b = 10)
+    )
+  )
+```
+
+```{r, echo=FALSE}
+fig1 + fig2
+```
+
+Reporting density is heavily concentrated in the United States, Australia, and Canada, with sparser longitudinal coverage elsewhere. Subsequent comparative visualizations therefore highlight primary high-reporting countries alongside Türkiye and an aggregated `Others` category.
+
+### Preliminary Anomaly Screening
+
+```{r}
+df_screen <- df %>%
+  filter(!(is.na(total_tested) | is.na(positive)) & total_tested >= 25) %>%
+  mutate(
+    Country_Region = if_else(
+      Country_Region %in% c("Turkey", "United States", "Australia", "Canada"),
+      Country_Region,
+      "Others"
+    ),
+    positivity_rate = round(positive / total_tested, 2)
+  )
+```
+
+```{r}
+df_screen %>%
+  mutate(Date = floor_date(Date, "week")) %>%
+  group_by(Date, Country_Region) %>%
+  summarise(
+    positivity_rate = mean(positivity_rate, na.rm = TRUE),
+    Count = n(),
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(positivity_rate)) %>%
+  ggplot(aes(Date, positivity_rate, colour = Country_Region)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_test() +
+  labs(
+    y = "Test Positivity Rate",
+    title = "Weekly Mean COVID-19 Test Positivity Rate"
+  ) +
+  theme(plot.title = element_text(size = 12, margin = margin(b = 10)))
+```
+
+```{r}
+df_screen %>%
+  mutate(Date = floor_date(Date, "week")) %>%
+  group_by(Date, Country_Region) %>%
+  summarise(
+    CFR = round(mean(death / positive, na.rm = TRUE), 2),
+    Count = n(),
+    .groups = "drop"
+  ) %>%
+  filter(!is.na(CFR) & is.finite(CFR)) %>%
+  ggplot(aes(Date, CFR, colour = Country_Region)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = scales::percent) +
+  theme_test() +
+  labs(
+    y = "Case Fatality Rate (CFR)",
+    title = "Weekly Mean COVID-19 Case Fatality Rate"
+  ) +
+  theme(plot.title = element_text(size = 12, margin = margin(b = 10)))
+```
+
+Initial screening reveals reporting anomalies in Australia's records (zero-denominator artifacts producing infinite or distorted ratios). Australia is excluded from the final analytical dataset, and zero-count rows (`positive == 0` or `death == 0`) alongside out-of-bounds CFR values (`CFR >= 1` or `CFR < 0`) are filtered out.
+
+### Analytical Dataset Construction
+
+```{r}
+COVID <- COVID_raw %>%
+  filter(
+    positive != 0,
+    death != 0,
+    !is.na(total_tested),
+    !is.na(positive),
+    total_tested >= 25,
+    Country_Region != "Australia"
+  ) %>%
+  mutate(
+    Date = as.Date(Date, format = "%Y-%m-%d"),
+    Country_Region = if_else(
+      Country_Region %in% c("Turkey", "United States", "Canada"),
+      Country_Region,
+      "Others"
+    ),
+    positivity_rate = round(positive / total_tested, 2),
+    CFR = round(death / positive, 2)
+  ) %>%
+  filter(CFR < 1 & CFR >= 0) %>%
+  select(-c(hospitalized, hospitalizedCurr)) %>%
+  rename(Country = Country_Region)
+```
+
+## Longitudinal Epidemiological Visualization
+
+To examine regional trajectories, daily mean positivity rates and cumulative case fatality rates are aggregated across reporting jurisdictions.
+
+```{r}
+COVID_4graphs <- COVID %>%
+  mutate(Date = floor_date(Date, "day")) %>%
+  group_by(Date, Country) %>%
+  summarise(
+    positivity_rate = mean(positivity_rate, na.rm = TRUE),
+    CFR = mean(CFR, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+COVID_4graphs %>%
+  ggplot(aes(Date, positivity_rate, color = Country)) +
+  geom_line() +
+  scale_y_continuous(labels = scales::percent) +
+  facet_wrap(~Country, scales = "free_y") +
+  theme_test() +
+  labs(
+    title = "COVID-19 Test Positivity Rate by Region",
+    x = NULL,
+    y = "Positivity Rate"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r}
+COVID_4graphs %>%
+  ggplot(aes(Date, CFR, color = Country)) +
+  geom_line() +
+  scale_y_continuous(labels = scales::percent) +
+  facet_wrap(~Country, scales = "free_y") +
+  theme_test() +
+  labs(
+    title = "COVID-19 Case Fatality Rate (CFR) by Region",
+    x = NULL,
+    y = "Case Fatality Rate"
+  ) +
+  theme(legend.position = "none")
+```
+
+Across the observation window, cumulative CFR generally trends downward following early pandemic peaks. Linear segments in Türkiye's trajectory reflect intermittent reporting gaps interpolated across consecutive available dates.
+
+### Temporal Progression Animations
+
+```{r}
+COVID_4graphs %>%
+  ggplot(aes(Date, positivity_rate, color = Country)) +
+  geom_line() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_test() +
+  labs(
+    title = "Temporal Trajectory of COVID-19 Positivity Rate",
+    caption = "Date: {frame_along}",
+    x = NULL,
+    y = "Positivity Rate"
+  ) +
+  transition_reveal(Date)
+```
+
+```{r}
+COVID_4graphs %>%
+  ggplot(aes(Date, CFR, color = Country)) +
+  geom_line() +
+  scale_y_continuous(labels = scales::percent) +
+  theme_test() +
+  labs(
+    title = "Temporal Trajectory of COVID-19 Case Fatality Rate (CFR)",
+    caption = "Date: {frame_along}",
+    x = NULL,
+    y = "Case Fatality Rate"
+  ) +
+  transition_reveal(Date)
+```
+
+## Geospatial Analysis: United States State-Level CFR
+
+To evaluate spatial heterogeneity, US state records are joined with administrative boundary polygons from Natural Earth (`rnaturalearth`) and aggregated to monthly mean CFR values.
+
+```{r}
+COVID_USA <- COVID %>%
+  filter(Country == "United States") %>%
+  rename(State = Province_State)
+
+COVID_USA %>%
+  count(State, wt = daily_tested) %>%
+  arrange(desc(n)) %>%
+  head()
+```
+
+```{r, warning=FALSE}
+USA <- ne_states(
+  country = "United States of America",
+  returnclass = "sf"
+) %>%
+  select(name_en, name_tr, geometry) %>%
+  rename(State = name_en)
+
+COVID_USA <- COVID_USA %>%
+  left_join(USA, by = "State") %>%
+  st_as_sf() %>%
+  mutate(Date = floor_date(Date, "months"))
+```
+
+```{r}
+COVID_USA_4map <- COVID_USA %>%
+  filter(State != "All States") %>%
+  group_by(Date, State, geometry) %>%
+  summarise(
+    CFR = round(mean(CFR, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  distinct(Date, State, .keep_all = TRUE)
+
+COVID_USA_4map %>%
+  count(Date)
+```
+
+Because state-level reporting completeness is sparse prior to April 2020, the spatiotemporal animation begins on `2020-04-01`:
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+if (!file.exists("animated.gif")) {
+  COVID_USA_4map_filtered <- COVID_USA_4map %>%
+    filter(Date >= "2020-04-01")
+
+  p <- COVID_USA_4map_filtered %>%
+    ggplot() +
+    geom_sf(aes(fill = CFR)) +
+    scale_fill_gradient2(
+      low = "blue",
+      mid = "white",
+      high = "red",
+      midpoint = median(COVID_USA$CFR, na.rm = TRUE),
+      na.value = "grey80"
+    ) +
+    coord_sf(xlim = c(-170, -65), ylim = c(25, 70)) +
+    theme_map() +
+    labs(
+      title = "COVID-19 Case Fatality Rate by US State\nMonth: {format(frame_time, '%B %Y')}",
+      fill = "CFR"
+    ) +
+    transition_time(Date) +
+    ease_aes("linear")
+
+  animated_gif <- animate(
+    p,
+    renderer = gifski_renderer(),
+    width = 800,
+    height = 400,
+    fps = 1,
+    duration = 8
+  )
+  anim_save("animated.gif", animation = animated_gif)
+}
+
+gif <- image_read("animated.gif")
+image_animate(gif, fps = 2, delay = 40)
+```
+
+## Summary & Methodological Limitations
+
+* **Data Wrangling & Quality Control:** Filtered incomplete surveillance fields and out-of-range reporting artifacts using `tidyverse`.
+* **Longitudinal Analysis:** Evaluated temporal trends in test positivity and cumulative CFR across key reporting regions.
+* **Geospatial Visualization:** Integrated `sf`, `rnaturalearth`, and `gganimate` to map monthly state-level CFR dynamics across the United States.
+
+**Methodological Note:** This exploratory analysis is based on aggregate public surveillance records and reflects unweighted regional averages of cumulative reported counts. Findings are intended for exploratory visualization and should not be interpreted as population-standardized clinical or public health estimates.
+
+---
+
+**Author:** Amir Ahmed Seid | Medical Student, Gaziantep University | Quantitative Biomedical Research & Healthcare Data Science
